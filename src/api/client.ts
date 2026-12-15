@@ -22,6 +22,9 @@ export class ApiError extends Error {
 /** Upper bound for followed pages, so a misbehaving server cannot cause an endless loop. */
 const MAX_PAGES = 50;
 
+/** A hanging request would otherwise block polling (and the PI lists) forever. */
+const REQUEST_TIMEOUT_MS = 15_000;
+
 /**
  * Defines the options required to initialize the ApiClient.
  */
@@ -65,6 +68,7 @@ export class ApiClient {
         const response = await fetch(url, {
             method: 'GET',
             headers: this.getHeaders(),
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         });
         return this.handleResponse<T>(response);
     }
@@ -77,6 +81,7 @@ export class ApiClient {
         const response = await fetch(url, {
             method: 'POST',
             headers: this.getHeaders(),
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
             body: JSON.stringify(body),
         });
         return this.handleResponse<T>(response);
@@ -90,6 +95,7 @@ export class ApiClient {
         const response = await fetch(url, {
             method: 'PUT',
             headers: this.getHeaders(),
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
             body: JSON.stringify(body),
         });
         return this.handleResponse<T>(response);
@@ -103,6 +109,7 @@ export class ApiClient {
         const response = await fetch(url, {
             method: 'PATCH',
             headers: this.getHeaders(),
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
             body: JSON.stringify(body),
         });
         return this.handleResponse<T>(response);
