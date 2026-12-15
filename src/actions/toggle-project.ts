@@ -244,6 +244,10 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
               } catch (err) {
                 streamDeck.logger.error("Failed to send organizationChanged to PI", err);
               }
+            // Push the new organization's projects and tags to the PI. The datasource selects pick up
+            // these messages directly. Doing it here (the settings are saved by now) avoids the race where
+            // the PI asked for projects before the new organization was stored and got an empty list.
+            await this.pushListsForOrg(newOrg);
         }
 
         // If tags changed and the corresponding entry is running for same org+project, patch tags
@@ -317,13 +321,9 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
         }
 
         try {
-            let activeEntry: TimeEntry | undefined;
-            try {
-                const response = await this.apiClient.getActiveTimeEntry();
-                activeEntry = response.data;
-            } catch (error) {
-                activeEntry = undefined;
-            }
+            // Only "404 = nothing running" counts as no entry. Any other failure aborts, otherwise an outage
+            // would start a second timer instead of stopping the running one.
+            const activeEntry = await this.apiClient.findActiveTimeEntry();
 
             const isThisProjectRunning = activeEntry?.project_id === projectId;
             // Captured at key press, so time spent in the stop popup is not tracked.
@@ -407,6 +407,26 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
         return true;
     }
 
+    /**
+     * Sends the project and tag lists of an organization to the property inspector.
+     */
+    private async pushListsForOrg(orgId: string): Promise<void> {
+        try {
+            const projects = orgId && this.getProjectsForOrg ? await this.getProjectsForOrg(orgId, { refresh: true }) : [];
+            streamDeck.ui.sendToPropertyInspector({
+                event: "getProjects",
+                items: projects.map(project => ({ label: project.name, value: project.id })),
+            });
+            const tags = orgId && this.getTagsForOrg ? await this.getTagsForOrg(orgId) : [];
+            streamDeck.ui.sendToPropertyInspector({
+                event: "getTags",
+                items: tags.map((tag: Tag) => ({ label: tag.name, value: tag.id })),
+            });
+        } catch (err) {
+            streamDeck.logger.error("Failed to push project/tag lists to PI", err);
+        }
+    }
+
     override onWillAppear(ev: WillAppearEvent<ActionSettings>): void {
         if (!ev.action.isKey()) return;
         // Seed the diff baseline with the persisted settings so later events compare against reality.
@@ -437,8 +457,9 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
         if (ev.payload.event === "getOrganizations") {
             streamDeck.logger.info("UI is requesting the list of organizations."); // Your requested log.
 
-            // If this is a refresh, re-fetch all the initial data.
-            if (this.triggerRefresh && "isRefresh" in ev.payload && ev.payload.isRefresh === true) {
+            // If this is a refresh, or nothing was loaded yet (e.g. the first fetch failed), re-fetch the data.
+            const isRefresh = "isRefresh" in ev.payload && ev.payload.isRefresh === true;
+            if (this.triggerRefresh && (isRefresh || this.memberships.length === 0)) {
                 streamDeck.logger.info("Refresh triggered for organizations. Fetching new data...");
                 await this.triggerRefresh();
             }

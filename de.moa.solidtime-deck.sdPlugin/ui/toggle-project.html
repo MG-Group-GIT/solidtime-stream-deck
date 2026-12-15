@@ -47,11 +47,11 @@
                 id="base-url-input"
                 global 
                 setting="solidtimeBaseUrl" 
-                placeholder="z. B. https://app.solidtime.io/api"
-                pattern="^https?://.+/api/?$"
+                placeholder="z. B. https://app.solidtime.io"
+                pattern="^\s*https?://\S+\s*$"
                 required>
             </sdpi-textfield>
-            <sdpi-note id="base-url-warning" style="display:none; margin-top:6px;">URL muss auf „/api“ enden. Beispiel: https://app.solidtime.io/api</sdpi-note>
+            <sdpi-note id="base-url-warning" style="display:none; margin-top:6px;">Adresse mit http:// oder https:// angeben, z. B. https://app.solidtime.io („/api“ wird ergänzt).</sdpi-note>
         </sdpi-item>
 
         <sdpi-item label="Access Token">
@@ -101,6 +101,7 @@
                     id="project-select"
                     setting="projectId"
                     datasource="getProjects"
+                    hot-reload
                     loading="Lädt Projekte …"
                     placeholder="Projekt wählen"
                     disabled>
@@ -124,6 +125,7 @@
                     id="tags-list"
                     setting="tagIds"
                     datasource="getTags"
+                    hot-reload
                     loading="Lädt Tags …"
                     disabled>
                 </sdpi-checkbox-list>
@@ -277,14 +279,13 @@
                     // Clear the bound setting for projectId
                     try { projectSelect.value = ''; } catch {}
                     try { projectSelect.dispatchEvent(new Event('change')); } catch {}
-                    // Delay refresh slightly to allow settings binding to persist organizationId
-                    setTimeout(() => { try { projectSelect.refresh(); } catch {} }, 100);
                 }
                 if (tagsList) {
                     // Clear the bound setting for tagIds
                     try { tagsList.value = []; } catch {}
                     try { tagsList.dispatchEvent(new Event('change')); } catch {}
-                    setTimeout(() => { try { tagsList.refresh?.(); setTagsEnabled(true); } catch {} }, 200);
+                    // The lists themselves are pushed by the plugin once the new organization is saved.
+                    setTagsEnabled(true);
                 }
             }
             if (orgSelect) {
