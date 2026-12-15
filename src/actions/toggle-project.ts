@@ -1,8 +1,8 @@
 import type { JsonValue } from "@elgato/utils";
-import { action, SendToPluginEvent, WillAppearEvent, WillDisappearEvent, SingletonAction, streamDeck, KeyDownEvent, DidReceiveSettingsEvent, KeyAction } from "@elgato/streamdeck";
+import { action, SendToPluginEvent, WillAppearEvent, WillDisappearEvent, SingletonAction, streamDeck, KeyDownEvent, KeyUpEvent, DidReceiveSettingsEvent, KeyAction } from "@elgato/streamdeck";
 import { ApiClient } from "../api/client";
 import { Project, TimeEntry, Membership, Tag, TimeEntryStopRequest } from "../api/types";
-import { ActionSettings, GlobalSettings } from "../settings";
+import { ActionSettings, GlobalSettings, resolveStopMode } from "../settings";
 import { formatKeyTime, normalizeColor, runningKeyImage } from "../key-image";
 import { parseReasons, promptStopReason } from "../stop-reason-dialog";
 
@@ -167,7 +167,11 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
      */
     private async applyKeyLook(action: KeyAction<ActionSettings>, settings: ActionSettings, running: boolean): Promise<void> {
         const look = running ? normalizeColor(settings.runningColor) : "stopped";
-        if (this.lastLooks.get(action.id) === look) return;
+        if (this.lastLooks.get(action.id) === look) {
+            // Image unchanged, but re-assert the state: Stream Deck may have switched it on its own.
+            await action.setState(running ? RUNNING_STATE : STOPPED_STATE);
+            return;
+        }
         this.lastLooks.set(action.id, look);
         if (running) {
             await action.setState(RUNNING_STATE);
@@ -355,12 +359,12 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
 
             if (isThisProjectRunning) {
                 // Stop in the org where the active entry is running (could be different)
-                await this.stopEntry(activeEntry!, nowWithoutMilliseconds);
+                await this.stopEntry(activeEntry!, nowWithoutMilliseconds, ev.payload.settings);
             } else {
                 if (activeEntry) {
                     // Solidtime allows only one running entry per user, so switching stops the old one.
                     // If the popup for the old entry is cancelled, keep it running and don't start the new one.
-                    const stopped = await this.stopEntry(activeEntry, nowWithoutMilliseconds);
+                    const stopped = await this.stopEntry(activeEntry, nowWithoutMilliseconds, ev.payload.settings);
                     if (!stopped) return;
                 }
 
@@ -387,15 +391,36 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
     }
 
     /**
-     * Stops a time entry. If enabled in the global settings, a popup first asks for the reason,
-     * which is saved as the entry's description.
+     * Stream Deck toggles a two-state key by itself on key release. Put back the state that matches the
+     * timer right away (the poll after the key press sets the new state once the API answered).
+     */
+    override async onKeyUp(ev: KeyUpEvent<ActionSettings>): Promise<void> {
+        if (!ev.action.isKey()) return;
+        const settings = ev.payload.settings || {};
+        const active = this.getActiveTimeEntry ? this.getActiveTimeEntry() : undefined;
+        this.lastLooks.delete(ev.action.id);
+        await this.applyKeyLook(ev.action, settings, !!active && !!settings.projectId && active.project_id === settings.projectId);
+    }
+
+    /**
+     * Stops a time entry. Depending on the button's "Beim Stoppen" setting, a popup asks for the reason,
+     * a fixed text is saved, or the description is left as is.
+     * @param pressedSettings Settings of the pressed key; used when no button for the entry's project is known.
      * @returns `false` if the user cancelled the popup (the entry keeps running), otherwise `true`.
      */
-    private async stopEntry(entry: TimeEntry, end: string): Promise<boolean> {
+    private async stopEntry(entry: TimeEntry, end: string, pressedSettings: ActionSettings): Promise<boolean> {
         const request: TimeEntryStopRequest = { end };
         const globalSettings = this.getGlobalSettings ? this.getGlobalSettings() : {};
+        // When switching projects, the entry being stopped belongs to another button: use that button's choice.
+        const ownerSettings = [...this.lastSettingsByActionId.values()].find(
+            s => s.projectId === entry.project_id && s.organizationId === entry.organization_id
+        ) ?? pressedSettings;
+        const mode = resolveStopMode(ownerSettings, globalSettings);
 
-        if (globalSettings.askStopReason !== false) {
+        if (mode === "text") {
+            const text = (ownerSettings.stopText ?? '').trim();
+            if (text !== '') request.description = text;
+        } else if (mode === "popup") {
             this.isPromptOpen = true;
             try {
                 let projectName = '';
@@ -412,7 +437,7 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
                     message: `${projectName || 'Projekt'} (${elapsed})\nMit welchem Grund soll der Eintrag gespeichert werden?`,
                     reasons: parseReasons(globalSettings.stopReasons),
                     initial: entry.description ?? '',
-                });
+                }, { executionPolicyBypass: globalSettings.popupExecutionPolicyBypass === true });
                 if (reason === null) {
                     streamDeck.logger.info("Stop popup cancelled; timer keeps running.");
                     return false;

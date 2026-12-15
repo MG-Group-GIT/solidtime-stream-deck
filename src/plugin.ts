@@ -12,6 +12,7 @@ let apiClient: ApiClient | undefined;
 let activeTimeEntry: TimeEntry | undefined;
 let pollingInterval: NodeJS.Timeout | undefined;
 let isPolling = false; // The lock to prevent overlapping polls.
+let pollAgain = false; // A poll was requested while one was running (e.g. right after a key press).
 let globalSettings: GlobalSettings = {}; // Latest global settings (also non-credential ones like the stop popup).
 
 // Caches
@@ -45,8 +46,12 @@ setInterval(async () => {
 // --- Core Logic Functions ---
 
 async function pollActiveTimer(): Promise<void> {
-    if (!apiClient || isPolling) {
-        return; // Don't run if not configured or if a poll is already in progress.
+    if (!apiClient) return;
+    if (isPolling) {
+        // The running poll may have read the state before the key press; poll again once it is done,
+        // otherwise its stale "nothing running" result would be the last word.
+        pollAgain = true;
+        return;
     }
 
     isPolling = true; // Set the lock.
@@ -62,6 +67,10 @@ async function pollActiveTimer(): Promise<void> {
         streamDeck.logger.error("Failed to update the buttons:", error);
     } finally {
         isPolling = false; // Always release the lock, otherwise polling stops for good after one error.
+        if (pollAgain) {
+            pollAgain = false;
+            void pollActiveTimer();
+        }
     }
 }
 
