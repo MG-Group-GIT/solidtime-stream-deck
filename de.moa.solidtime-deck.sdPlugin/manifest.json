@@ -9,6 +9,7 @@
 			"Icon": "imgs/actions/toggle-project/icon",
 			"Tooltip": "Toggles a Solidtime project timer.",
 			"PropertyInspectorPath": "ui/toggle-project.html",
+			"DisableAutomaticStates": true,
 			"Controllers": [
 				"Keypad"
 			],

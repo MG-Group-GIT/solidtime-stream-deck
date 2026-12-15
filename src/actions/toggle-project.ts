@@ -3,7 +3,7 @@ import { action, SendToPluginEvent, WillAppearEvent, WillDisappearEvent, Singlet
 import { ApiClient } from "../api/client";
 import { Project, TimeEntry, Membership, Tag, TimeEntryStopRequest } from "../api/types";
 import { ActionSettings, GlobalSettings } from "../settings";
-import { normalizeColor, runningKeyImage } from "../key-image";
+import { formatKeyTime, normalizeColor, runningKeyImage } from "../key-image";
 import { parseReasons, promptStopReason } from "../stop-reason-dialog";
 
 // IMPORTANT: These state indices must match the order of the "States" array
@@ -81,8 +81,8 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
     // A cache to store the last title set for each button, preventing unnecessary updates and flickering.
     private lastTitles: Map<string, string> = new Map();
     private lastSettingsByActionId: Map<string, ActionSettings> = new Map();
-    // Same idea for the running-state image: only re-send it when the chosen color changes.
-    private lastRunningColors: Map<string, string> = new Map();
+    // Last look sent per button ("stopped" or the running color), so the image is only re-sent on changes.
+    private lastLooks: Map<string, string> = new Map();
     // While the stop popup is open, further key presses are ignored so only one popup exists at a time.
     private isPromptOpen = false;
 
@@ -141,8 +141,8 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
             const startTime = new Date(activeEntry.start);
             const now = this.apiClient ? this.apiClient.serverNow() : new Date();
             const elapsedSeconds = (now.getTime() - startTime.getTime()) / 1000;
-            const elapsedTimeString = formatElapsedTime(elapsedSeconds);
-            finalTitle = `${baseTitle}\n${elapsedTimeString}`;
+            const elapsedTimeString = formatKeyTime(elapsedSeconds);
+            finalTitle = baseTitle ? `${baseTitle}\n${elapsedTimeString}` : elapsedTimeString;
         }
         
         this.conditionallySetTitle(action, finalTitle);
@@ -161,14 +161,36 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
     }
 
     /**
-     * Sets the image of the "Running" state to the color chosen in the button settings.
-     * Only sends the image when the color changed since the last call for this button.
+     * Shows the key as running (filled with the chosen color) or stopped (manifest image).
+     * The color image is sent right after switching to the running state and again on every color change,
+     * instead of once in advance for a hidden state (which left the running key on the manifest green).
      */
-    private applyRunningColor(action: KeyAction<ActionSettings>, settings: ActionSettings): void {
-        const color = normalizeColor(settings.runningColor);
-        if (this.lastRunningColors.get(action.id) === color) return;
-        action.setImage(runningKeyImage(color), { state: RUNNING_STATE });
-        this.lastRunningColors.set(action.id, color);
+    private async applyKeyLook(action: KeyAction<ActionSettings>, settings: ActionSettings, running: boolean): Promise<void> {
+        const look = running ? normalizeColor(settings.runningColor) : "stopped";
+        if (this.lastLooks.get(action.id) === look) return;
+        this.lastLooks.set(action.id, look);
+        if (running) {
+            await action.setState(RUNNING_STATE);
+            await action.setImage(runningKeyImage(look), { state: RUNNING_STATE });
+        } else {
+            await action.setImage(undefined, { state: RUNNING_STATE }); // back to the manifest image
+            await action.setState(STOPPED_STATE);
+        }
+    }
+
+    /**
+     * Called every second: advances the elapsed time on running keys from the cached active entry,
+     * without any API request (the 5 s poll keeps the entry itself up to date).
+     */
+    public async tickRunningTitles(): Promise<void> {
+        const activeEntry = this.getActiveTimeEntry ? this.getActiveTimeEntry() : undefined;
+        if (!activeEntry?.project_id) return;
+        for (const action of this.actions) {
+            if (!action.isKey()) continue;
+            const settings = this.lastSettingsByActionId.get(action.id);
+            if (!settings || settings.projectId !== activeEntry.project_id || settings.showElapsedTime === false) continue;
+            await this.updateTitle(action, settings, activeEntry);
+        }
     }
 
     /**
@@ -183,14 +205,13 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
             const settings = await action.getSettings();
 
             if (!settings.projectId) {
-                action.setState(STOPPED_STATE);
+                await this.applyKeyLook(action, settings, false);
                 this.conditionallySetTitle(action, '');
                 continue;
             }
 
-            const isRunning = activeEntry && activeEntry.project_id === settings.projectId;
-            this.applyRunningColor(action, settings);
-            action.setState(isRunning ? RUNNING_STATE : STOPPED_STATE);
+            const isRunning = !!activeEntry && activeEntry.project_id === settings.projectId;
+            await this.applyKeyLook(action, settings, isRunning);
 
             await this.updateTitle(action, settings, activeEntry);
         }
@@ -284,7 +305,9 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
         // Cache latest settings for next diff and update title
         // On an org change the tags were just cleared above, so cache what was actually saved.
         this.lastSettingsByActionId.set(ev.action.id, { ...newSettings, tagIds: orgChanged ? [] : newTagIds });
-        this.applyRunningColor(ev.action, newSettings);
+        // A new color must show right away if this button's timer is running.
+        const runningNow = !!activeEntryForTitle && !!newSettings.projectId && activeEntryForTitle.project_id === newSettings.projectId;
+        await this.applyKeyLook(ev.action, newSettings, runningNow);
         await this.updateTitle(ev.action, newSettings, activeEntryForTitle);
     }
     
@@ -432,9 +455,9 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
         // Seed the diff baseline with the persisted settings so later events compare against reality.
         const settings = ev.payload.settings || {};
         this.lastSettingsByActionId.set(ev.action.id, { ...settings, tagIds: normalizeTagIds(settings.tagIds) || [] });
-        this.lastRunningColors.delete(ev.action.id);
-        this.applyRunningColor(ev.action, settings);
-        ev.action.setState(STOPPED_STATE);
+        this.lastLooks.delete(ev.action.id);
+        const active = this.getActiveTimeEntry ? this.getActiveTimeEntry() : undefined;
+        void this.applyKeyLook(ev.action, settings, !!active && !!settings.projectId && active.project_id === settings.projectId);
     }
 
     /**
@@ -442,7 +465,7 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
      */
     override onWillDisappear(ev: WillDisappearEvent<ActionSettings>): void {
         this.lastTitles.delete(ev.action.id);
-        this.lastRunningColors.delete(ev.action.id);
+        this.lastLooks.delete(ev.action.id);
     }
 
     /**

@@ -13,7 +13,7 @@ export function normalizeColor(color: string | undefined): string {
  */
 export function runningKeyImage(color: string | undefined): string {
     const fill = normalizeColor(color);
-    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144">
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
   <rect x="0" y="0" width="144" height="144" fill="${fill}"/>
   <g fill="#000" fill-opacity="0.28">
     <rect x="68" y="17" width="9" height="9"/>
@@ -23,4 +23,19 @@ export function runningKeyImage(color: string | undefined): string {
   </g>
   <circle cx="72" cy="82" r="55" fill="none" stroke="#000" stroke-opacity="0.28" stroke-width="5"/>
 </svg>`;
+    // Sent as a base64 data URL: a raw SVG string was not rendered by Stream Deck (the key stayed black).
+    return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+}
+
+/**
+ * Formats the elapsed time for the key as two lines, larger unit on top:
+ * under a minute "42s"; then "12m" over "05s"; from an hour "3h" over "07m"; from a day "2d" over "04h".
+ */
+export function formatKeyTime(totalSeconds: number): string {
+    const s = Math.max(0, Math.floor(totalSeconds));
+    const pad = (n: number) => String(n).padStart(2, "0");
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m\n${pad(s % 60)}s`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h\n${pad(Math.floor((s % 3600) / 60))}m`;
+    return `${Math.floor(s / 86400)}d\n${pad(Math.floor((s % 86400) / 3600))}h`;
 }

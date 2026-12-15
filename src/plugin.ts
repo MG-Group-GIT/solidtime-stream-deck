@@ -28,6 +28,20 @@ const tagsCache = new Map<string, { data: Tag[]; timestamp: number; inFlight?: P
 const toggleAction = new ToggleProjectAction();
 streamDeck.actions.registerAction(toggleAction);
 
+// Advance the elapsed time on running keys every second (no API calls; the 5 s poll refreshes the data).
+let isTicking = false;
+setInterval(async () => {
+    if (isTicking) return;
+    isTicking = true;
+    try {
+        await toggleAction.tickRunningTitles();
+    } catch (error) {
+        streamDeck.logger.warn("Failed to update the running time:", error);
+    } finally {
+        isTicking = false;
+    }
+}, 1000);
+
 // --- Core Logic Functions ---
 
 async function pollActiveTimer(): Promise<void> {
