@@ -139,7 +139,7 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
         let finalTitle = baseTitle;
         if (isRunning && showElapsedTime) {
             const startTime = new Date(activeEntry.start);
-            const now = new Date();
+            const now = this.apiClient ? this.apiClient.serverNow() : new Date();
             const elapsedSeconds = (now.getTime() - startTime.getTime()) / 1000;
             const elapsedTimeString = formatElapsedTime(elapsedSeconds);
             finalTitle = `${baseTitle}\n${elapsedTimeString}`;
@@ -327,8 +327,8 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
 
             const isThisProjectRunning = activeEntry?.project_id === projectId;
             // Captured at key press, so time spent in the stop popup is not tracked.
-            const now = new Date().toISOString();
-            const nowWithoutMilliseconds = now.split('.')[0] + 'Z';
+            // Uses the server clock: the computer running Stream Deck may be off (VMs often are).
+            const nowWithoutMilliseconds = this.apiClient.serverNowIso();
 
             if (isThisProjectRunning) {
                 // Stop in the org where the active entry is running (could be different)

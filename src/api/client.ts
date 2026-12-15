@@ -36,6 +36,8 @@ type ApiClientOptions = {
  */
 export class ApiClient {
     private options: ApiClientOptions;
+    // Difference between the server clock and this computer's clock, learned from the HTTP "Date" header.
+    private clockOffsetMs = 0;
 
     constructor(options: ApiClientOptions) {
         if (!options.baseUrl || !options.accessToken) {
@@ -110,6 +112,7 @@ export class ApiClient {
      * Handles the response from the fetch call, checking for errors.
      */
     private async handleResponse<T>(response: globalThis.Response): Promise<T> {
+        this.learnClockOffset(response.headers.get('date'));
         if (!response.ok) {
             const errorBody = await response.text();
             throw new ApiError(response.status, `API Error: ${response.status} ${response.statusText} - ${errorBody}`);
@@ -121,6 +124,29 @@ export class ApiClient {
         }
 
         return response.json() as Promise<T>;
+    }
+
+    /**
+     * Remembers how far this computer's clock is off from the server. Start and end times are sent by the
+     * client, so a skewed clock (e.g. a VM) made timers start "in the future" and show far too little time.
+     * The header only has second precision, so offsets below 2 s are ignored to avoid jitter.
+     */
+    private learnClockOffset(dateHeader: string | null): void {
+        if (!dateHeader) return;
+        const serverMs = Date.parse(dateHeader);
+        if (Number.isNaN(serverMs)) return;
+        const offset = serverMs + 500 - Date.now(); // +500: the header is truncated to the full second
+        this.clockOffsetMs = Math.abs(offset) >= 2000 ? offset : 0;
+    }
+
+    /** Current time according to the server clock (falls back to the local clock until a response arrived). */
+    public serverNow(): Date {
+        return new Date(Date.now() + this.clockOffsetMs);
+    }
+
+    /** Current server time in the format solidtime expects ("YYYY-MM-DDTHH:MM:SSZ"). */
+    public serverNowIso(): string {
+        return this.serverNow().toISOString().split('.')[0] + 'Z';
     }
 
     /**
