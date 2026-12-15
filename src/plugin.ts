@@ -1,7 +1,7 @@
 import streamDeck, { DeviceDidConnectEvent, DidReceiveGlobalSettingsEvent, DidReceiveSettingsEvent } from "@elgato/streamdeck";
 import { ApiClient } from "./api/client";
 import { ToggleProjectAction } from "./actions/toggle-project";
-import { ActionSettings, GlobalSettings } from "./settings";
+import { ActionSettings, GlobalSettings, normalizeBaseUrl } from "./settings";
 import { Project, TimeEntry, Membership, Tag } from "./api/types";
 
 // --- Setup ---
@@ -12,6 +12,7 @@ let apiClient: ApiClient | undefined;
 let activeTimeEntry: TimeEntry | undefined;
 let pollingInterval: NodeJS.Timeout | undefined;
 let isPolling = false; // The lock to prevent overlapping polls.
+let pollAgain = false; // A poll was requested while one was running (e.g. right after a key press).
 let globalSettings: GlobalSettings = {}; // Latest global settings (also non-credential ones like the stop popup).
 
 // Caches
@@ -24,36 +25,53 @@ let membershipsInFlight: Promise<Membership[]> | undefined;
 const projectsCache = new Map<string, { data: Project[]; timestamp: number; inFlight?: Promise<Project[]> }>();
 const tagsCache = new Map<string, { data: Tag[]; timestamp: number; inFlight?: Promise<Tag[]> }>();
 
-// --- Validation helpers ---
-function normalizeBaseUrl(url?: string): string | undefined {
-    if (!url) return undefined;
-    const trimmed = url.trim();
-    if (trimmed.endsWith('/api')) return trimmed; // correct
-    if (trimmed.endsWith('/api/')) return trimmed.slice(0, -1); // normalize trailing slash
-    return undefined; // invalid according to our rule
-}
-
 // --- Action Registration ---
 const toggleAction = new ToggleProjectAction();
 streamDeck.actions.registerAction(toggleAction);
 
+// Advance the elapsed time on running keys every second (no API calls; the 5 s poll refreshes the data).
+let isTicking = false;
+setInterval(async () => {
+    if (isTicking) return;
+    isTicking = true;
+    try {
+        await toggleAction.tickRunningTitles();
+    } catch (error) {
+        streamDeck.logger.warn("Failed to update the running time:", error);
+    } finally {
+        isTicking = false;
+    }
+}, 1000);
+
 // --- Core Logic Functions ---
 
 async function pollActiveTimer(): Promise<void> {
-    if (!apiClient || isPolling) {
-        return; // Don't run if not configured or if a poll is already in progress.
+    if (!apiClient) return;
+    if (isPolling) {
+        // The running poll may have read the state before the key press; poll again once it is done,
+        // otherwise its stale "nothing running" result would be the last word.
+        pollAgain = true;
+        return;
     }
 
     isPolling = true; // Set the lock.
     try {
-        const activeEntryResponse = await apiClient.getActiveTimeEntry();
-        activeTimeEntry = activeEntryResponse.data;
+        try {
+            activeTimeEntry = await apiClient.findActiveTimeEntry();
+        } catch (error) {
+            // Keep the last known state on a temporary failure instead of flipping all buttons to "stopped".
+            streamDeck.logger.warn("Failed to poll the active time entry:", error);
+        }
+        await toggleAction.updateAllButtonStates(activeTimeEntry);
     } catch (error) {
-        activeTimeEntry = undefined;
+        streamDeck.logger.error("Failed to update the buttons:", error);
+    } finally {
+        isPolling = false; // Always release the lock, otherwise polling stops for good after one error.
+        if (pollAgain) {
+            pollAgain = false;
+            void pollActiveTimer();
+        }
     }
-
-    await toggleAction.updateAllButtonStates(activeTimeEntry);
-    isPolling = false; // Release the lock.
 }
 
 // --- Caching helpers ---
@@ -209,7 +227,7 @@ async function initializeApiClient(settings: GlobalSettings): Promise<void> {
         if (!settings.solidtimeBaseUrl) {
             streamDeck.logger.warn("Global settings missing base URL, API client not initialized.");
         } else if (!normalizeBaseUrl(settings.solidtimeBaseUrl)) {
-            streamDeck.logger.warn("Solidtime URL must end with '/api'. API client not initialized.");
+            streamDeck.logger.warn("Solidtime URL is not a valid http(s) address. API client not initialized.");
         } else if (!settings.accessToken) {
             streamDeck.logger.warn("Global settings missing access token, API client not initialized.");
         }

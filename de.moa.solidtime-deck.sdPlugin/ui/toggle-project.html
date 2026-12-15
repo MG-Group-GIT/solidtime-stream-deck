@@ -47,11 +47,11 @@
                 id="base-url-input"
                 global 
                 setting="solidtimeBaseUrl" 
-                placeholder="z. B. https://app.solidtime.io/api"
-                pattern="^https?://.+/api/?$"
+                placeholder="z. B. https://app.solidtime.io"
+                pattern="^\s*https?://\S+\s*$"
                 required>
             </sdpi-textfield>
-            <sdpi-note id="base-url-warning" style="display:none; margin-top:6px;">URL muss auf „/api“ enden. Beispiel: https://app.solidtime.io/api</sdpi-note>
+            <sdpi-note id="base-url-warning" style="display:none; margin-top:6px;">Adresse mit http:// oder https:// angeben, z. B. https://app.solidtime.io („/api“ wird ergänzt).</sdpi-note>
         </sdpi-item>
 
         <sdpi-item label="Access Token">
@@ -62,11 +62,12 @@
             </sdpi-password>
         </sdpi-item>
 
-        <sdpi-item label="Grund-Popup" title="Beim Stoppen eines Timers ein Fenster am PC anzeigen, in dem der Grund eingetragen wird. Er wird als Beschreibung gespeichert.">
-            <sdpi-checkbox global setting="askStopReason" default="true" label="Beim Stoppen nach Grund fragen"></sdpi-checkbox>
+        <sdpi-item label="Popup-Start" title="Nur für Windows-Rechner, auf denen das Grund-Fenster nicht erscheint.">
+            <sdpi-checkbox global setting="popupExecutionPolicyBypass" default="false" label="PowerShell mit „-ExecutionPolicy Bypass“ starten"></sdpi-checkbox>
+            <sdpi-note style="margin-top:6px;">Nur aktivieren, wenn das Grund-Fenster beim Stoppen nicht aufgeht (z. B. auf Firmen-Notebooks). Virenscanner können diesen Start als verdächtig melden.</sdpi-note>
         </sdpi-item>
 
-        <sdpi-item label="Gründe">
+        <sdpi-item label="Gründe (Popup)">
             <sdpi-textarea global setting="stopReasons" rows="4" placeholder="Server-Update&#10;Meeting&#10;Support"></sdpi-textarea>
             <sdpi-note style="margin-top:6px;">Ein Grund pro Zeile. Im Popup auswählbar, eigener Text ist trotzdem möglich. „Abbrechen“ lässt den Timer weiterlaufen.</sdpi-note>
         </sdpi-item>
@@ -101,6 +102,7 @@
                     id="project-select"
                     setting="projectId"
                     datasource="getProjects"
+                    hot-reload
                     loading="Lädt Projekte …"
                     placeholder="Projekt wählen"
                     disabled>
@@ -117,6 +119,18 @@
         <sdpi-textfield setting="description" placeholder="Optionale Beschreibung"></sdpi-textfield>
     </sdpi-item>
 
+    <sdpi-item label="Beim Stoppen" title="Was beim Stoppen dieses Timers als Beschreibung gespeichert wird.">
+        <sdpi-select id="stop-mode" setting="stopMode" default="popup">
+            <option value="popup">Fenster: Grund abfragen</option>
+            <option value="text">Festen Text speichern</option>
+            <option value="none">Nichts (Beschreibung bleibt)</option>
+        </sdpi-select>
+    </sdpi-item>
+
+    <sdpi-item id="stop-text-item" label="Stopp-Text" title="Wird beim Stoppen ohne Nachfrage als Beschreibung gespeichert.">
+        <sdpi-textfield setting="stopText" placeholder="z. B. Server-Update"></sdpi-textfield>
+    </sdpi-item>
+
     <sdpi-item label="Tags">
         <div class="flex-container">
             <div class="flex-grow">
@@ -124,6 +138,7 @@
                     id="tags-list"
                     setting="tagIds"
                     datasource="getTags"
+                    hot-reload
                     loading="Lädt Tags …"
                     disabled>
                 </sdpi-checkbox-list>
@@ -277,14 +292,13 @@
                     // Clear the bound setting for projectId
                     try { projectSelect.value = ''; } catch {}
                     try { projectSelect.dispatchEvent(new Event('change')); } catch {}
-                    // Delay refresh slightly to allow settings binding to persist organizationId
-                    setTimeout(() => { try { projectSelect.refresh(); } catch {} }, 100);
                 }
                 if (tagsList) {
                     // Clear the bound setting for tagIds
                     try { tagsList.value = []; } catch {}
                     try { tagsList.dispatchEvent(new Event('change')); } catch {}
-                    setTimeout(() => { try { tagsList.refresh?.(); setTagsEnabled(true); } catch {} }, 200);
+                    // The lists themselves are pushed by the plugin once the new organization is saved.
+                    setTagsEnabled(true);
                 }
             }
             if (orgSelect) {
@@ -292,6 +306,19 @@
                 orgSelect.addEventListener('input', onOrgChanged);
                 // orgSelect.addEventListener('sdpi-change', onOrgChanged);
             }
+
+            // Show the fixed-text field only when "Festen Text speichern" is chosen.
+            const stopMode = document.getElementById('stop-mode');
+            const stopTextItem = document.getElementById('stop-text-item');
+            function updateStopText() {
+                if (!stopMode || !stopTextItem) return;
+                stopTextItem.style.display = (stopMode.value || 'popup') === 'text' ? '' : 'none';
+            }
+            if (stopMode) {
+                stopMode.addEventListener('input', updateStopText);
+                stopMode.addEventListener('change', updateStopText);
+            }
+            setTimeout(updateStopText, 200);
 
             // After components initialize, toggle availability based on current organization selection.
             setTimeout(() => {

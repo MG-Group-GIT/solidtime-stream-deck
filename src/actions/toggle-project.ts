@@ -1,9 +1,9 @@
 import type { JsonValue } from "@elgato/utils";
-import { action, SendToPluginEvent, WillAppearEvent, WillDisappearEvent, SingletonAction, streamDeck, KeyDownEvent, DidReceiveSettingsEvent, KeyAction } from "@elgato/streamdeck";
+import { action, SendToPluginEvent, WillAppearEvent, WillDisappearEvent, SingletonAction, streamDeck, KeyDownEvent, KeyUpEvent, DidReceiveSettingsEvent, KeyAction } from "@elgato/streamdeck";
 import { ApiClient } from "../api/client";
 import { Project, TimeEntry, Membership, Tag, TimeEntryStopRequest } from "../api/types";
-import { ActionSettings, GlobalSettings } from "../settings";
-import { normalizeColor, runningKeyImage } from "../key-image";
+import { ActionSettings, GlobalSettings, resolveStopMode } from "../settings";
+import { formatKeyTime, normalizeColor, runningKeyImage } from "../key-image";
 import { parseReasons, promptStopReason } from "../stop-reason-dialog";
 
 // IMPORTANT: These state indices must match the order of the "States" array
@@ -81,8 +81,8 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
     // A cache to store the last title set for each button, preventing unnecessary updates and flickering.
     private lastTitles: Map<string, string> = new Map();
     private lastSettingsByActionId: Map<string, ActionSettings> = new Map();
-    // Same idea for the running-state image: only re-send it when the chosen color changes.
-    private lastRunningColors: Map<string, string> = new Map();
+    // Last look sent per button ("stopped" or the running color), so the image is only re-sent on changes.
+    private lastLooks: Map<string, string> = new Map();
     // While the stop popup is open, further key presses are ignored so only one popup exists at a time.
     private isPromptOpen = false;
 
@@ -139,10 +139,10 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
         let finalTitle = baseTitle;
         if (isRunning && showElapsedTime) {
             const startTime = new Date(activeEntry.start);
-            const now = new Date();
+            const now = this.apiClient ? this.apiClient.serverNow() : new Date();
             const elapsedSeconds = (now.getTime() - startTime.getTime()) / 1000;
-            const elapsedTimeString = formatElapsedTime(elapsedSeconds);
-            finalTitle = `${baseTitle}\n${elapsedTimeString}`;
+            const elapsedTimeString = formatKeyTime(elapsedSeconds);
+            finalTitle = baseTitle ? `${baseTitle}\n${elapsedTimeString}` : elapsedTimeString;
         }
         
         this.conditionallySetTitle(action, finalTitle);
@@ -161,14 +161,40 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
     }
 
     /**
-     * Sets the image of the "Running" state to the color chosen in the button settings.
-     * Only sends the image when the color changed since the last call for this button.
+     * Shows the key as running (filled with the chosen color) or stopped (manifest image).
+     * The color image is sent right after switching to the running state and again on every color change,
+     * instead of once in advance for a hidden state (which left the running key on the manifest green).
      */
-    private applyRunningColor(action: KeyAction<ActionSettings>, settings: ActionSettings): void {
-        const color = normalizeColor(settings.runningColor);
-        if (this.lastRunningColors.get(action.id) === color) return;
-        action.setImage(runningKeyImage(color), { state: RUNNING_STATE });
-        this.lastRunningColors.set(action.id, color);
+    private async applyKeyLook(action: KeyAction<ActionSettings>, settings: ActionSettings, running: boolean): Promise<void> {
+        const look = running ? normalizeColor(settings.runningColor) : "stopped";
+        if (this.lastLooks.get(action.id) === look) {
+            // Image unchanged, but re-assert the state: Stream Deck may have switched it on its own.
+            await action.setState(running ? RUNNING_STATE : STOPPED_STATE);
+            return;
+        }
+        this.lastLooks.set(action.id, look);
+        if (running) {
+            await action.setState(RUNNING_STATE);
+            await action.setImage(runningKeyImage(look), { state: RUNNING_STATE });
+        } else {
+            await action.setImage(undefined, { state: RUNNING_STATE }); // back to the manifest image
+            await action.setState(STOPPED_STATE);
+        }
+    }
+
+    /**
+     * Called every second: advances the elapsed time on running keys from the cached active entry,
+     * without any API request (the 5 s poll keeps the entry itself up to date).
+     */
+    public async tickRunningTitles(): Promise<void> {
+        const activeEntry = this.getActiveTimeEntry ? this.getActiveTimeEntry() : undefined;
+        if (!activeEntry?.project_id) return;
+        for (const action of this.actions) {
+            if (!action.isKey()) continue;
+            const settings = this.lastSettingsByActionId.get(action.id);
+            if (!settings || settings.projectId !== activeEntry.project_id || settings.showElapsedTime === false) continue;
+            await this.updateTitle(action, settings, activeEntry);
+        }
     }
 
     /**
@@ -183,14 +209,13 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
             const settings = await action.getSettings();
 
             if (!settings.projectId) {
-                action.setState(STOPPED_STATE);
+                await this.applyKeyLook(action, settings, false);
                 this.conditionallySetTitle(action, '');
                 continue;
             }
 
-            const isRunning = activeEntry && activeEntry.project_id === settings.projectId;
-            this.applyRunningColor(action, settings);
-            action.setState(isRunning ? RUNNING_STATE : STOPPED_STATE);
+            const isRunning = !!activeEntry && activeEntry.project_id === settings.projectId;
+            await this.applyKeyLook(action, settings, isRunning);
 
             await this.updateTitle(action, settings, activeEntry);
         }
@@ -244,6 +269,10 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
               } catch (err) {
                 streamDeck.logger.error("Failed to send organizationChanged to PI", err);
               }
+            // Push the new organization's projects and tags to the PI. The datasource selects pick up
+            // these messages directly. Doing it here (the settings are saved by now) avoids the race where
+            // the PI asked for projects before the new organization was stored and got an empty list.
+            await this.pushListsForOrg(newOrg);
         }
 
         // If tags changed and the corresponding entry is running for same org+project, patch tags
@@ -280,7 +309,9 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
         // Cache latest settings for next diff and update title
         // On an org change the tags were just cleared above, so cache what was actually saved.
         this.lastSettingsByActionId.set(ev.action.id, { ...newSettings, tagIds: orgChanged ? [] : newTagIds });
-        this.applyRunningColor(ev.action, newSettings);
+        // A new color must show right away if this button's timer is running.
+        const runningNow = !!activeEntryForTitle && !!newSettings.projectId && activeEntryForTitle.project_id === newSettings.projectId;
+        await this.applyKeyLook(ev.action, newSettings, runningNow);
         await this.updateTitle(ev.action, newSettings, activeEntryForTitle);
     }
     
@@ -317,27 +348,23 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
         }
 
         try {
-            let activeEntry: TimeEntry | undefined;
-            try {
-                const response = await this.apiClient.getActiveTimeEntry();
-                activeEntry = response.data;
-            } catch (error) {
-                activeEntry = undefined;
-            }
+            // Only "404 = nothing running" counts as no entry. Any other failure aborts, otherwise an outage
+            // would start a second timer instead of stopping the running one.
+            const activeEntry = await this.apiClient.findActiveTimeEntry();
 
             const isThisProjectRunning = activeEntry?.project_id === projectId;
             // Captured at key press, so time spent in the stop popup is not tracked.
-            const now = new Date().toISOString();
-            const nowWithoutMilliseconds = now.split('.')[0] + 'Z';
+            // Uses the server clock: the computer running Stream Deck may be off (VMs often are).
+            const nowWithoutMilliseconds = this.apiClient.serverNowIso();
 
             if (isThisProjectRunning) {
                 // Stop in the org where the active entry is running (could be different)
-                await this.stopEntry(activeEntry!, nowWithoutMilliseconds);
+                await this.stopEntry(activeEntry!, nowWithoutMilliseconds, ev.payload.settings);
             } else {
                 if (activeEntry) {
                     // Solidtime allows only one running entry per user, so switching stops the old one.
                     // If the popup for the old entry is cancelled, keep it running and don't start the new one.
-                    const stopped = await this.stopEntry(activeEntry, nowWithoutMilliseconds);
+                    const stopped = await this.stopEntry(activeEntry, nowWithoutMilliseconds, ev.payload.settings);
                     if (!stopped) return;
                 }
 
@@ -364,15 +391,36 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
     }
 
     /**
-     * Stops a time entry. If enabled in the global settings, a popup first asks for the reason,
-     * which is saved as the entry's description.
+     * Stream Deck toggles a two-state key by itself on key release. Put back the state that matches the
+     * timer right away (the poll after the key press sets the new state once the API answered).
+     */
+    override async onKeyUp(ev: KeyUpEvent<ActionSettings>): Promise<void> {
+        if (!ev.action.isKey()) return;
+        const settings = ev.payload.settings || {};
+        const active = this.getActiveTimeEntry ? this.getActiveTimeEntry() : undefined;
+        this.lastLooks.delete(ev.action.id);
+        await this.applyKeyLook(ev.action, settings, !!active && !!settings.projectId && active.project_id === settings.projectId);
+    }
+
+    /**
+     * Stops a time entry. Depending on the button's "Beim Stoppen" setting, a popup asks for the reason,
+     * a fixed text is saved, or the description is left as is.
+     * @param pressedSettings Settings of the pressed key; used when no button for the entry's project is known.
      * @returns `false` if the user cancelled the popup (the entry keeps running), otherwise `true`.
      */
-    private async stopEntry(entry: TimeEntry, end: string): Promise<boolean> {
+    private async stopEntry(entry: TimeEntry, end: string, pressedSettings: ActionSettings): Promise<boolean> {
         const request: TimeEntryStopRequest = { end };
         const globalSettings = this.getGlobalSettings ? this.getGlobalSettings() : {};
+        // When switching projects, the entry being stopped belongs to another button: use that button's choice.
+        const ownerSettings = [...this.lastSettingsByActionId.values()].find(
+            s => s.projectId === entry.project_id && s.organizationId === entry.organization_id
+        ) ?? pressedSettings;
+        const mode = resolveStopMode(ownerSettings, globalSettings);
 
-        if (globalSettings.askStopReason !== false) {
+        if (mode === "text") {
+            const text = (ownerSettings.stopText ?? '').trim();
+            if (text !== '') request.description = text;
+        } else if (mode === "popup") {
             this.isPromptOpen = true;
             try {
                 let projectName = '';
@@ -389,7 +437,7 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
                     message: `${projectName || 'Projekt'} (${elapsed})\nMit welchem Grund soll der Eintrag gespeichert werden?`,
                     reasons: parseReasons(globalSettings.stopReasons),
                     initial: entry.description ?? '',
-                });
+                }, { executionPolicyBypass: globalSettings.popupExecutionPolicyBypass === true });
                 if (reason === null) {
                     streamDeck.logger.info("Stop popup cancelled; timer keeps running.");
                     return false;
@@ -407,14 +455,34 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
         return true;
     }
 
+    /**
+     * Sends the project and tag lists of an organization to the property inspector.
+     */
+    private async pushListsForOrg(orgId: string): Promise<void> {
+        try {
+            const projects = orgId && this.getProjectsForOrg ? await this.getProjectsForOrg(orgId, { refresh: true }) : [];
+            streamDeck.ui.sendToPropertyInspector({
+                event: "getProjects",
+                items: projects.map(project => ({ label: project.name, value: project.id })),
+            });
+            const tags = orgId && this.getTagsForOrg ? await this.getTagsForOrg(orgId) : [];
+            streamDeck.ui.sendToPropertyInspector({
+                event: "getTags",
+                items: tags.map((tag: Tag) => ({ label: tag.name, value: tag.id })),
+            });
+        } catch (err) {
+            streamDeck.logger.error("Failed to push project/tag lists to PI", err);
+        }
+    }
+
     override onWillAppear(ev: WillAppearEvent<ActionSettings>): void {
         if (!ev.action.isKey()) return;
         // Seed the diff baseline with the persisted settings so later events compare against reality.
         const settings = ev.payload.settings || {};
         this.lastSettingsByActionId.set(ev.action.id, { ...settings, tagIds: normalizeTagIds(settings.tagIds) || [] });
-        this.lastRunningColors.delete(ev.action.id);
-        this.applyRunningColor(ev.action, settings);
-        ev.action.setState(STOPPED_STATE);
+        this.lastLooks.delete(ev.action.id);
+        const active = this.getActiveTimeEntry ? this.getActiveTimeEntry() : undefined;
+        void this.applyKeyLook(ev.action, settings, !!active && !!settings.projectId && active.project_id === settings.projectId);
     }
 
     /**
@@ -422,7 +490,7 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
      */
     override onWillDisappear(ev: WillDisappearEvent<ActionSettings>): void {
         this.lastTitles.delete(ev.action.id);
-        this.lastRunningColors.delete(ev.action.id);
+        this.lastLooks.delete(ev.action.id);
     }
 
     /**
@@ -437,8 +505,9 @@ export class ToggleProjectAction extends SingletonAction<ActionSettings> {
         if (ev.payload.event === "getOrganizations") {
             streamDeck.logger.info("UI is requesting the list of organizations."); // Your requested log.
 
-            // If this is a refresh, re-fetch all the initial data.
-            if (this.triggerRefresh && "isRefresh" in ev.payload && ev.payload.isRefresh === true) {
+            // If this is a refresh, or nothing was loaded yet (e.g. the first fetch failed), re-fetch the data.
+            const isRefresh = "isRefresh" in ev.payload && ev.payload.isRefresh === true;
+            if (this.triggerRefresh && (isRefresh || this.memberships.length === 0)) {
                 streamDeck.logger.info("Refresh triggered for organizations. Fetching new data...");
                 await this.triggerRefresh();
             }

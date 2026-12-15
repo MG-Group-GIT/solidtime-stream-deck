@@ -1,6 +1,6 @@
 {
 	"Name": "Solidtime Plus",
-	"Version": "1.1.0.0",
+	"Version": "1.2.0.0",
 	"Author": "benjavides, MOA Group",
 	"Actions": [
 		{
@@ -9,6 +9,7 @@
 			"Icon": "imgs/actions/toggle-project/icon",
 			"Tooltip": "Toggles a Solidtime project timer.",
 			"PropertyInspectorPath": "ui/toggle-project.html",
+			"DisableAutomaticStates": true,
 			"Controllers": [
 				"Keypad"
 			],
@@ -33,7 +34,7 @@
 	"Icon": "imgs/plugin/marketplace",
 	"SDKVersion": 3,
 	"Software": {
-		"MinimumVersion": "6.9"
+		"MinimumVersion": "7.1"
 	},
 	"OS": [
 		{
@@ -46,8 +47,7 @@
 		}
 	],
 	"Nodejs": {
-		"Version": "20",
-		"Debug": "enabled"
+		"Version": "24"
 	},
 	"UUID": "de.moa.solidtime-deck"
 }

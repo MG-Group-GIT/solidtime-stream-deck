@@ -136,7 +136,7 @@ export function parseReasons(raw: string | undefined): string[] {
  * Shows a native popup on the computer asking for the reason a timer is stopped.
  * @returns The entered reason, or `null` if the user cancelled. Rejects if the dialog could not be shown.
  */
-export function promptStopReason(prompt: StopReasonPrompt): Promise<string | null> {
+export function promptStopReason(prompt: StopReasonPrompt, options: { executionPolicyBypass?: boolean } = {}): Promise<string | null> {
     return new Promise((resolve, reject) => {
         const callback = (error: (Error & { code?: unknown; killed?: boolean }) | null, stdout: string) => {
             if (!error) {
@@ -155,7 +155,13 @@ export function promptStopReason(prompt: StopReasonPrompt): Promise<string | nul
             const encoded = Buffer.from(WINDOWS_SCRIPT, "utf16le").toString("base64");
             execFile(
                 "powershell.exe",
-                ["-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+                // "-ExecutionPolicy Bypass" only when enabled in the global settings: normally not needed for
+                // -EncodedCommand and it makes virus scanners suspicious, but some managed laptops require it.
+                [
+                    "-NoProfile", "-NonInteractive", "-STA",
+                    ...(options.executionPolicyBypass ? ["-ExecutionPolicy", "Bypass"] : []),
+                    "-EncodedCommand", encoded,
+                ],
                 {
                     env: { ...process.env, SOLIDTIME_STOP_PROMPT: JSON.stringify(prompt) },
                     windowsHide: true,
